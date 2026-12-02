@@ -1,11 +1,12 @@
 from pathlib import Path
+import struct
 
 import pypcode
 from pytest import mark
 import pytest
 from pcode_graph.pcode import dump_operation
 from pcode_graph.translator import ChunkOps, LiftStats, Translator
-from tests.fixtures import x86_64, outdir, ArchContext, arm64
+from tests.fixtures import x86_64, outdir, ArchContext, arm64, arm32
 
 
 def test_assembling_x86(outdir: Path, x86_64: ArchContext):
@@ -192,3 +193,66 @@ def test_arm64_window_smaller_than_code(arm64: ArchContext, window: int):
     assert st.lifted_bytes == len(code)
     assert st.skipped_bytes == st.truncated_bytes == 0
     assert st.coverage == 1.0
+
+
+# Inline data in code (e.g. an ARM literal pool after an unconditional branch):
+# one word is not a valid instruction, the other decodes by chance as `andeq`.
+ARM32_BASE = 0x1000
+ARM32_CODE_WITH_DATA = struct.pack(
+    "<5I",
+    0xE3A00001,  # 0x1000  mov r0, #1
+    0xEA000001,  # 0x1004  b   0x1010, over the literal pool
+    0x0001C399,  # 0x1008  .word: not a valid instruction
+    0x00020743,  # 0x100c  .word: decodes as andeq r0, r2, r3, asr #14
+    0xE12FFF1E,  # 0x1010  bx  lr
+)
+ARM32_CODE_ADDRESSES = [ARM32_BASE, ARM32_BASE + 4, ARM32_BASE + 16]
+# As given by the `$d` and `$a` mapping symbols of an ELF binary
+ARM32_DATA_RANGES = [(ARM32_BASE + 8, ARM32_BASE + 16)]
+
+
+def test_disassemble_covers_code_after_data(arm32: ArchContext):
+    instructions = arm32.translator.disassemble(
+        ARM32_CODE_WITH_DATA, ARM32_BASE, excluded=ARM32_DATA_RANGES
+    )
+    assert [i.address for i in instructions] == ARM32_CODE_ADDRESSES
+
+
+def test_translate_skips_data(arm32: ArchContext):
+    st = LiftStats()
+    chunks = arm32.translator.iter_operations(
+        ARM32_CODE_WITH_DATA, ARM32_BASE, stats=st, excluded=ARM32_DATA_RANGES
+    )
+    ops = [op for chunk in chunks for op in chunk.operations]
+    lifted = [op.inputs[0].offset for op in ops if op.opcode == pypcode.OpCode.IMARK]
+    assert lifted == ARM32_CODE_ADDRESSES
+    assert st.excluded_bytes == 8
+    assert st.coverage == 1.0
+
+
+def test_translate_keeps_decodable_code_after_branch(arm32: ArchContext):
+    """Code only reachable indirectly (e.g. switch cases) must not be skipped."""
+
+    code = struct.pack(
+        "<5I",
+        0xE3A00001,  # mov r0, #1
+        0xEA000001,  # b   0x1010
+        0xE3A00002,  # mov r0, #2
+        0xE3A00003,  # mov r0, #3
+        0xE12FFF1E,  # bx  lr
+    )
+    ops = arm32.translator.translate(code, ARM32_BASE)
+    lifted = [op.inputs[0].offset for op in ops if op.opcode == pypcode.OpCode.IMARK]
+    assert lifted == [ARM32_BASE + 4 * i for i in range(5)]
+
+
+def test_translate_keeps_conditional_return_fallthrough(arm32: ArchContext):
+    code = struct.pack(
+        "<3I",
+        0x012FFF1E,  # bxeq lr
+        0x0001C399,  # .word: not a valid instruction
+        0xE12FFF1E,  # bx   lr
+    )
+    ops = arm32.translator.translate(code, ARM32_BASE)
+    lifted = [op.inputs[0].offset for op in ops if op.opcode == pypcode.OpCode.IMARK]
+    assert lifted == [ARM32_BASE, ARM32_BASE + 8]

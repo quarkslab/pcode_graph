@@ -18,7 +18,7 @@ from pcode_graph.graph import CDG, Edge, EdgeKinds, NodeIndex, NodeKinds, Node
 from pcode_graph.pcode import from_native_opcode
 from pcode_graph.registers import SPECIAL_REGISTERS
 from pcode_graph.simplifier import GraphSimplifier
-from pcode_graph.translator import Translator
+from pcode_graph.translator import ExcludedRanges, Translator
 
 from pypcode import OpCode
 from loguru import logger
@@ -389,6 +389,7 @@ def make_graph_from_binary(
     code: bytes,
     base_address: int,
     flags: MakerFlags | None = None,
+    excluded: ExcludedRanges = (),
 ) -> CDG:
     """Makes a CDG graph from a piece of binary code.
 
@@ -397,12 +398,13 @@ def make_graph_from_binary(
         code (bytes): The binary code to translate.
         base_address (int): The address of the first instruction of the given code.
         flags (MakerFlags): determines what to put in the graph.
+        excluded (ExcludedRanges): address ranges not to lift, such as inline data.
 
     Returns:
         CDG: the graph built.
     """
 
-    operations = translator.translate(code, base_address)
+    operations = translator.translate(code, base_address, excluded)
     prg = Program(arch=translator.arch, operations=operations)
     run_analyses(prg)
     return make_graph(prg, flags)

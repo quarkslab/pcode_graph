@@ -1,8 +1,15 @@
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from typing import Iterator, NamedTuple
+from typing import NamedTuple
 from loguru import logger
 import pypcode
 from pcode_graph.arch import Arch
+
+#: ``[start, end)`` address range.
+type AddressRange = tuple[int, int]
+#: Sorted, disjoint address ranges that must not be lifted, such as inline data
+#: in code sections.
+type ExcludedRanges = Sequence[AddressRange]
 
 
 @dataclass(slots=True)
@@ -40,6 +47,8 @@ class Instruction:
 class LiftStats:
     total_bytes: int = 0
     lifted_bytes: int = 0
+    #: Bytes ignored because they lie in excluded ranges.
+    excluded_bytes: int = 0
     skipped_bytes: int = 0
     truncated_bytes: int = 0
     num_instructions: int = 0
@@ -48,7 +57,8 @@ class LiftStats:
 
     @property
     def coverage(self) -> float:
-        return self.lifted_bytes / self.total_bytes if self.total_bytes else 1.0
+        code_bytes = self.total_bytes - self.excluded_bytes
+        return self.lifted_bytes / code_bytes if code_bytes else 1.0
 
 
 class ArchParams(NamedTuple):
@@ -115,6 +125,26 @@ def get_pcode_context_arch(context: pypcode.Context) -> Arch:
     raise ValueError(f"Unsupported context with {processor=} and {size=}")
 
 
+def iter_code_ranges(
+    size: int, base_address: int, excluded: ExcludedRanges
+) -> Iterator[AddressRange]:
+    """Yields the ``[start, end)`` offsets of ``[0, size)`` outside excluded ranges."""
+
+    cursor = 0
+    for start_address, end_address in excluded:
+        if start_address - base_address >= size:
+            break
+        start = max(start_address - base_address, cursor)
+        end = min(end_address - base_address, size)
+        if end <= start:
+            continue
+        if start > cursor:
+            yield cursor, start
+        cursor = end
+    if cursor < size:
+        yield cursor, size
+
+
 class Translator:
 
     def __init__(self, arch_context: pypcode.Context | Arch):
@@ -127,11 +157,16 @@ class Translator:
 
         self.alignment, self.max_instr_size = ARCH_PARAMETERS[self.arch]
 
-    def translate(self, data: bytes, base_address: int) -> list[pypcode.PcodeOp]:
+    def translate(
+        self,
+        data: bytes,
+        base_address: int,
+        excluded: ExcludedRanges = (),
+    ) -> list[pypcode.PcodeOp]:
         """Translates a piece of code into P-Code operations."""
 
         ops = []
-        for chunk in self.iter_operations(data, base_address):
+        for chunk in self.iter_operations(data, base_address, excluded=excluded):
             ops += chunk.operations
         return ops
 
@@ -142,13 +177,15 @@ class Translator:
         window: int = 4096,
         max_instructions: int = 1024,
         stats: LiftStats | None = None,
+        excluded: ExcludedRanges = (),
     ) -> Iterator[ChunkOps]:
         """Translates a piece of code into P-Code, handling errors and avoiding
         out-of-memory for big sections.
 
         Each ChunkOps covers a contiguous range: undecodable bytes are skipped,
         ``instruction_alignment`` at a time. ``window`` and ``max_instructions``
-        both bound the memory of a single call.
+        both bound the memory of a single call. Bytes in ``excluded`` address
+        ranges are not lifted.
         """
 
         assert window > 1 and max_instructions > 1
@@ -156,6 +193,22 @@ class Translator:
             stats = LiftStats()
         stats.total_bytes += len(data)
 
+        code_bytes = 0
+        for start, end in iter_code_ranges(len(data), base_address, excluded):
+            code_bytes += end - start
+            yield from self._iter_code_operations(
+                data[start:end], base_address + start, window, max_instructions, stats
+            )
+        stats.excluded_bytes += len(data) - code_bytes
+
+    def _iter_code_operations(
+        self,
+        data: bytes,
+        base_address: int,
+        window: int,
+        max_instructions: int,
+        stats: LiftStats,
+    ) -> Iterator[ChunkOps]:
         offset = 0
         padded_data = data
         if self.arch in {Arch.mips_32, Arch.mips_64}:
@@ -224,17 +277,30 @@ class Translator:
                 stats.resyncs += 1
                 offset += self.alignment
 
-    def disassemble(self, code: bytes, base_address: int) -> Iterator[Instruction]:
-        data = self.context.disassemble(code, base_address=base_address)
-        for i in data.instructions:
-            yield Instruction(i.addr.offset, i.length, i.mnem, i.body)
+    def disassemble(
+        self,
+        code: bytes,
+        base_address: int,
+        excluded: ExcludedRanges = (),
+    ) -> Iterator[Instruction]:
+        """Disassembles code, stopping at the first undecodable instruction of
+        each range outside ``excluded``."""
+
+        for start, end in iter_code_ranges(len(code), base_address, excluded):
+            data = self.context.disassemble(
+                code[start:end], base_address=base_address + start
+            )
+            for i in data.instructions:
+                yield Instruction(i.addr.offset, i.length, i.mnem, i.body)
 
     def dump_asm(
         self,
         code: bytes,
         base_address: int,
         print_address: bool = True,
+        excluded: ExcludedRanges = (),
     ) -> str:
         return "\n".join(
-            i.dump(print_address) for i in self.disassemble(code, base_address)
+            i.dump(print_address)
+            for i in self.disassemble(code, base_address, excluded)
         )

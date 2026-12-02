@@ -21,6 +21,7 @@ Options:
     -b, --base-address <int>    Consider the given assembly starts at given address [Default: 0].
     -D, --dataflow-only         Only extract dataflow graph (and no control flow), this implies -F.
     -F, --flat-cfg              Disable basic block nodes in the graph.
+    -I, --include-data          Translate the whole content of code sections, do not use ARM mapping symbols to exclude data/thumb.
     -o, --output <path>         Where to write the output.
     -h, --help                  This help.
     -d, --debug                 Debug mode: do no catch exceptions.
@@ -83,9 +84,11 @@ def main():
         else:
             output = sys.stdout
 
+        exclude_arm_data = not args["--include-data"]
+
         if args["functions"]:
             assert binary, "Command 'functions' requires a binary file"
-            for f in iter_functions(binary):
+            for f in iter_functions(binary, exclude_arm_data):
                 print(
                     f"{hex(f.address)}: {f.name}: {len(f.content)} bytes", file=output
                 )
@@ -101,9 +104,10 @@ def main():
             if function_name or chunk_begin_end:
                 if function_name:
                     # Lift function
-                    function = get_function(binary, function_name)
+                    function = get_function(binary, function_name, exclude_arm_data)
                     start_address = function.address
                     code = function.content
+                    excluded = function.excluded
                 else:
                     # Lift piece of code
                     if not re.search("[a-fA-FxX]", chunk_begin_end):
@@ -113,25 +117,37 @@ def main():
                     start_address, end_address = [
                         int(a, 16) for a in chunk_begin_end.split(":")
                     ]
-                    code = lookup_chunk(binary, start_address, end_address)
+                    chunk = lookup_chunk(
+                        binary, start_address, end_address, exclude_arm_data
+                    )
+                    code = chunk.content
+                    excluded = chunk.excluded
                 if args["asm"]:
-                    print(translator.dump_asm(code, start_address, False), file=output)
+                    print(
+                        translator.dump_asm(
+                            code, start_address, False, excluded=excluded
+                        ),
+                        file=output,
+                    )
                     sys.exit(0)
-                operations = translator.translate(code, start_address)
+                operations = translator.translate(code, start_address, excluded)
             else:
                 # Lift everything
-                for section in iter_code_sections(binary):
+                for section in iter_code_sections(binary, exclude_arm_data):
                     if args["asm"]:
                         print(f"; Section at {hex(section.address)}", file=output)
                         print(
                             translator.dump_asm(
-                                section.content, section.address, False
+                                section.content,
+                                section.address,
+                                False,
+                                excluded=section.excluded,
                             ),
                             file=output,
                         )
                     else:
                         operations += translator.translate(
-                            section.content, section.address
+                            section.content, section.address, section.excluded
                         )
                 if args["asm"]:
                     sys.exit(0)
